@@ -54,6 +54,8 @@ use std::sync::{Arc, Condvar, Mutex};
 /// instead.
 pub struct Emulator<P: Program> {
     state: P::State,
+    /// Closes the owned queue before the runtime and its executor drop.
+    _closer: Option<Closer<Event<P>>>,
     runtime: Runtime<P::Executor, Outbox<Event<P>>, Event<P>>,
     renderer: P::Renderer,
     mode: Mode,
@@ -69,7 +71,6 @@ pub struct Emulator<P: Program> {
     input_method: InputMethod,
     mouse_interaction: mouse::Interaction,
     queue: Option<Arc<Queue<Event<P>>>>,
-    _closer: Option<Closer<Event<P>>>,
     tasks: HashMap<DispatchId, usize>,
     leftover: Vec<Queued<P::Message>>,
     frame_owed: bool,
