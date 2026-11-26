@@ -31,6 +31,7 @@ enum Message {
     Resize(window::Id, Size),
     Close(window::Id),
     Closed(window::Id),
+    Opened(window::Id),
     Exit,
 }
 
@@ -51,6 +52,7 @@ struct State {
     pasted: Option<Result<Arc<String>, clipboard::Error>>,
     got: Vec<Got>,
     closed: Option<window::Id>,
+    opened: Vec<window::Id>,
 }
 
 struct App;
@@ -128,6 +130,10 @@ impl Program for App {
                 state.closed = Some(id);
                 Task::none()
             }
+            Message::Opened(id) => {
+                state.opened.push(id);
+                Task::none()
+            }
             Message::Exit => iced_test::runtime::exit(),
         }
     }
@@ -148,7 +154,10 @@ impl Program for App {
     }
 
     fn subscription(&self, _state: &State) -> Subscription<Message> {
-        iced_test::runtime::window::close_events().map(Message::Closed)
+        Subscription::batch([
+            iced_test::runtime::window::close_events().map(Message::Closed),
+            iced_test::runtime::window::open_events().map(Message::Opened),
+        ])
     }
 }
 
@@ -332,4 +341,11 @@ fn close_and_exit_set_their_flags() {
     let _ = emulator.send(&app, Message::Exit);
 
     assert!(emulator.window_state().has_exited);
+}
+
+#[test]
+fn the_window_reports_it_opened_once_after_boot() {
+    let (_app, emulator) = boot();
+
+    assert_eq!(emulator.state().opened, [emulator.window_id()]);
 }

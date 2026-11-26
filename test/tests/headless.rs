@@ -27,7 +27,7 @@ use iced_widget::{Column, text_input};
 use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -58,6 +58,9 @@ enum Message {
     Redrawn,
     Burst,
     Grow,
+    KnowWindow(window::Id),
+    Maximize,
+    Flood,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,6 +71,7 @@ enum Redraw {
     Always,
     Grow,
     Ask,
+    Maximize,
 }
 
 #[derive(Default)]
@@ -78,6 +82,7 @@ struct State {
     paused: bool,
     sleepy: bool,
     stuck: bool,
+    one_shot: bool,
     watch_keys: bool,
     redraw: Redraw,
     log: Vec<&'static str>,
@@ -90,6 +95,8 @@ struct State {
     redrawn: usize,
     bursts: usize,
     grown: bool,
+    window: Option<window::Id>,
+    maximize_sent: bool,
 }
 
 /// A door a task or a recipe waits behind until the test opens it.
@@ -136,7 +143,11 @@ struct Gates {
     task: Gate,
     chain_a: Gate,
     chain_b: Gate,
+    one_shot: Gate,
+    flood: Gate,
     made: Arc<AtomicUsize>,
+    views: Arc<AtomicUsize>,
+    flood_dropped: Arc<AtomicBool>,
 }
 
 struct App {
@@ -237,6 +248,47 @@ impl Recipe for Sleepy {
         .flatten()
         .filter_map(|event| futures::future::ready(character(&event).map(|_| Message::Late)))
         .boxed()
+    }
+}
+
+/// Takes one `o`, drops its events, and answers the key once its gate
+/// opens.
+struct OneShot(Gate);
+
+impl Recipe for OneShot {
+    type Output = Message;
+
+    fn hash(&self, state: &mut Hasher) {
+        "one-shot".hash(state);
+    }
+
+    fn stream(self: Box<Self>, input: EventStream) -> BoxStream<Message> {
+        let gate = self.0;
+
+        stream::once(async move {
+            let mut input = input;
+
+            while let Some(event) = input.next().await {
+                if character(&event).as_deref() == Some("o") {
+                    break;
+                }
+            }
+
+            drop(input);
+            gate.wait().await;
+
+            Message::Start
+        })
+        .boxed()
+    }
+}
+
+/// Sets its flag when the stream holding it is dropped.
+struct Sentinel(Arc<AtomicBool>);
+
+impl Drop for Sentinel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -446,6 +498,7 @@ impl Program for App {
                 Task::none()
             }
             Message::Burst => {
+                state.log.push("burst");
                 state.bursts += 1;
                 Task::none()
             }
@@ -455,6 +508,33 @@ impl Program for App {
                 iced_test::runtime::window::oldest()
                     .and_then(|id| iced_test::runtime::window::resize(id, GROWN))
             }
+            Message::KnowWindow(id) => {
+                state.window = Some(id);
+                Task::none()
+            }
+            Message::Maximize => {
+                state.maximize_sent = true;
+
+                let id = state.window.expect("The window is known");
+                iced_test::runtime::window::maximize(id, true)
+            }
+            Message::Flood => {
+                let wait = self.gates.flood.wait();
+                let sentinel = Sentinel(self.gates.flood_dropped.clone());
+
+                let flood = stream::unfold(
+                    (sentinel, Some(wait), 0),
+                    |(sentinel, wait, count)| async move {
+                        if let Some(wait) = wait {
+                            wait.await;
+                        }
+
+                        Some((Message::Pressed(count), (sentinel, None, count + 1)))
+                    },
+                );
+
+                Task::run(flood, |message| message)
+            }
         }
     }
 
@@ -463,10 +543,13 @@ impl Program for App {
         state: &'a State,
         _window: window::Id,
     ) -> impl Widget<Message, Theme, Self::Renderer> + 'a {
+        let _ = self.gates.views.fetch_add(1, Ordering::SeqCst);
+
         let announce = match state.redraw {
             Redraw::Once if state.redrawn == 0 => Announce::publish(Message::Redrawn),
             Redraw::Always => Announce::publish(Message::Burst),
             Redraw::Grow if !state.grown => Announce::publish(Message::Grow),
+            Redraw::Maximize if !state.maximize_sent => Announce::publish(Message::Maximize),
             Redraw::Ask => Announce {
                 message: None,
                 ask: true,
@@ -533,6 +616,12 @@ impl Program for App {
 
         if state.stuck {
             subscriptions.push(subscription::from_recipe(Stuck));
+        }
+
+        if state.one_shot {
+            subscriptions.push(subscription::from_recipe(OneShot(
+                self.gates.one_shot.clone(),
+            )));
         }
 
         Subscription::batch(subscriptions)
@@ -744,7 +833,11 @@ fn several_events_in_one_dispatch_share_one_update_of_the_user_interface() {
         settle(&mut emulator, &app);
     }
 
+    let views = app.gates.views.load(Ordering::SeqCst);
     let id = emulator.dispatch_all(&app, &[character_key("a"), character_key("b")]);
+
+    assert_eq!(app.gates.views.load(Ordering::SeqCst) - views, 1);
+
     settle(&mut emulator, &app);
 
     assert_eq!(emulator.state().input, "ab");
@@ -1144,4 +1237,82 @@ fn an_instruction_goes_through_the_subscriptions_of_a_caller_driven_emulator() {
 
     assert!(!emulator.state().modal);
     assert_eq!(emulator.state().closes, 1);
+}
+
+#[test]
+fn a_recipe_that_drops_its_events_holds_the_key_it_took_until_its_output_is_sent() {
+    let app = App::new(|state| state.one_shot = true);
+    let mut emulator = boot(&app);
+    settle(&mut emulator, &app);
+
+    let id = emulator.dispatch(&app, character_key("o"));
+
+    let error = emulator
+        .settle(&app, &[], Duration::from_millis(300), draw)
+        .expect_err("The key is held until its output is sent");
+
+    let Unsettled::Deadline { outstanding, .. } = &error else {
+        panic!("Expected a deadline, got {error}");
+    };
+
+    assert!(
+        outstanding
+            .by_recipe
+            .iter()
+            .any(|(delivery, _)| delivery.tag == id)
+    );
+    assert!(emulator.state().log.is_empty());
+
+    app.gates.one_shot.open();
+    settle(&mut emulator, &app);
+
+    assert_eq!(emulator.state().log, ["start"]);
+    assert_eq!(emulator.pending_tasks(id), 1);
+}
+
+#[test]
+fn a_sender_waiting_on_a_full_queue_ends_when_the_emulator_goes() {
+    let app = App::new(|_| {});
+    let mut emulator = boot(&app);
+    settle(&mut emulator, &app);
+
+    emulator.set_queue_capacity(4);
+
+    let _ = emulator.send(&app, Message::Flood);
+    app.gates.flood.open();
+
+    wait_until("a full queue", || emulator.queued() >= 4);
+
+    drop(emulator);
+
+    wait_until("the flood to be dropped", || {
+        app.gates.flood_dropped.load(Ordering::SeqCst)
+    });
+}
+
+#[test]
+fn a_capped_redraws_leftovers_reach_update_before_a_later_send() {
+    let app = App::new(|state| state.redraw = Redraw::Always);
+    let mut emulator = boot(&app);
+
+    let _ = emulator.redraw(&app, Instant::now());
+    let _ = emulator.send(&app, Message::Late);
+
+    assert_eq!(emulator.state().log, ["burst", "burst", "burst", "late"]);
+}
+
+#[test]
+fn a_ready_window_setter_started_during_a_redraw_lands_after_that_draw() {
+    let app = App::new(|state| state.redraw = Redraw::Maximize);
+    let mut emulator = boot(&app);
+
+    let _ = emulator.send(&app, Message::KnowWindow(emulator.window_id()));
+    let _ = emulator.redraw(&app, Instant::now());
+
+    assert!(emulator.state().maximize_sent);
+    assert!(!emulator.window_state().is_maximized);
+
+    settle(&mut emulator, &app);
+
+    assert!(emulator.window_state().is_maximized);
 }

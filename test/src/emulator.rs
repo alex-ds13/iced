@@ -69,6 +69,7 @@ pub struct Emulator<P: Program> {
     input_method: InputMethod,
     mouse_interaction: mouse::Interaction,
     queue: Option<Arc<Queue<Event<P>>>>,
+    _closer: Option<Closer<Event<P>>>,
     tasks: HashMap<DispatchId, usize>,
     leftover: Vec<Queued<P::Message>>,
     frame_owed: bool,
@@ -309,7 +310,8 @@ impl<P: Program + 'static> Emulator<P> {
     /// [`redraw`](Self::redraw), and the runtime work that arrives later
     /// through [`drain_batch`](Self::drain_batch). The boot task runs as
     /// dispatch [`BOOT`](Self::BOOT), its ready output applied before this
-    /// returns. A first frame is owed.
+    /// returns, and the window's `Opened` event is queued under it, as the
+    /// windowed shell reports the window it creates. A first frame is owed.
     pub fn headless(program: &P, size: Size) -> Emulator<P> {
         let queue = Arc::new(Queue::new(QUEUE_CAPACITY));
 
@@ -333,6 +335,18 @@ impl<P: Program + 'static> Emulator<P> {
 
         let _ = emulator.apply(program, outputs, actions, false);
         emulator.frame_owed = true;
+
+        let _ = emulator.follow_up(
+            id,
+            runtime::Action::Event {
+                window: emulator.window,
+                event: core::Event::Window(window::Event::Opened {
+                    position: Some(emulator.surface.position),
+                    size,
+                    scale_factor: emulator.surface.scale_factor,
+                }),
+            },
+        );
 
         emulator
     }
@@ -392,6 +406,7 @@ impl<P: Program + 'static> Emulator<P> {
             redraw_at: None,
             input_method: InputMethod::Disabled,
             mouse_interaction: mouse::Interaction::None,
+            _closer: queue.clone().map(Closer),
             queue,
             tasks: HashMap::new(),
             leftover: Vec::new(),
@@ -504,6 +519,11 @@ impl<P: Program + 'static> Emulator<P> {
     /// An interaction goes through the user interface and the subscriptions
     /// as in [`dispatch`](Self::dispatch), but its messages and tasks are
     /// delivered to the caller-owned channel.
+    ///
+    /// What [`Event::Ready`] waits for depends on the [`Mode`], and it never
+    /// covers what subscriptions make from the instruction's events, nor a
+    /// widget's clipboard reply: they reach `update` through the channel
+    /// after it, so a caller that needs them waits for their effect.
     pub fn run(&mut self, program: &P, instruction: &Instruction) {
         let user_interface = UserInterface::build(
             program.view(&self.state, self.window),
@@ -664,6 +684,10 @@ impl<P: Program + 'static> Emulator<P> {
     ///
     /// `CloseRequested`, `Focused`, and `Unfocused` take this path too.
     ///
+    /// Events go in as given: the windowed shell fills the `modifiers` of a
+    /// key event from the window state, so the caller keeps them in step
+    /// with the last `ModifiersChanged` it dispatched.
+    ///
     /// # Panics
     ///
     /// When the [`Emulator`] was not made with [`headless`](Self::headless).
@@ -677,7 +701,11 @@ impl<P: Program + 'static> Emulator<P> {
     /// Every subscription sees all of them before any of their messages
     /// reaches `update`, so a step whose outcome depends on a message closing
     /// a subscription must dispatch one event at a time with
-    /// [`dispatch`](Self::dispatch).
+    /// [`dispatch`](Self::dispatch). As with `dispatch`, the caller keeps
+    /// the `modifiers` of key events in step with its `ModifiersChanged`.
+    ///
+    /// A capped redraw's leftover messages reach `update` first, then the
+    /// messages of these events, as in [`send`](Self::send).
     ///
     /// # Panics
     ///
@@ -686,7 +714,9 @@ impl<P: Program + 'static> Emulator<P> {
         let _ = self.queue("dispatch");
 
         let id = self.next_id();
-        let messages = self.interact(program, events, id);
+
+        let mut messages: VecDeque<Queued<P::Message>> = std::mem::take(&mut self.leftover).into();
+        messages.extend(self.interact(program, events, id));
 
         let _ = self.apply(program, messages, Vec::new(), false);
         self.frame_owed = true;
@@ -699,6 +729,9 @@ impl<P: Program + 'static> Emulator<P> {
     /// returns its id. Meant for setup a user cannot reach, and for messages
     /// a harness delivers by hand.
     ///
+    /// The messages a capped redraw left reach `update` first, as they were
+    /// published before this one.
+    ///
     /// # Panics
     ///
     /// When the [`Emulator`] was not made with [`headless`](Self::headless).
@@ -707,12 +740,10 @@ impl<P: Program + 'static> Emulator<P> {
 
         let id = self.next_id();
 
-        let _ = self.apply(
-            program,
-            VecDeque::from([(message, id, None)]),
-            Vec::new(),
-            false,
-        );
+        let mut messages: VecDeque<Queued<P::Message>> = std::mem::take(&mut self.leftover).into();
+        messages.push_back((message, id, None));
+
+        let _ = self.apply(program, messages, Vec::new(), false);
 
         id
     }
@@ -1768,6 +1799,11 @@ impl<P: Program + 'static> Emulator<P> {
 ///
 /// A [`Mode`] can be used to make an [`Emulator`] wait for side effects to finish before
 /// continuing execution.
+///
+/// Every mode counts only the tasks an [`Instruction`] starts (and, in
+/// [`Mode::Zen`], the tasks their results start). The messages
+/// subscriptions make from the instruction's events, and a widget's
+/// clipboard reply, arrive outside [`Event::Ready`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     /// Waits for all tasks spawned by an [`Instruction`], as well as all tasks indirectly
@@ -1943,7 +1979,7 @@ impl<T> Sink<T> for Outbox<T> {
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         match self.get_mut() {
             Self::Caller(sender) => Pin::new(sender).poll_ready(cx),
-            Self::Owned(queue) => queue.poll_ready(cx).map(Ok),
+            Self::Owned(queue) => queue.poll_ready(cx),
         }
     }
 
@@ -1951,8 +1987,11 @@ impl<T> Sink<T> for Outbox<T> {
         match self.get_mut() {
             Self::Caller(sender) => Pin::new(sender).start_send(item),
             Self::Owned(queue) => {
-                queue.push(item);
-                Ok(())
+                if queue.push(item) {
+                    Ok(())
+                } else {
+                    Err(disconnected())
+                }
             }
         }
     }
@@ -1984,6 +2023,7 @@ struct QueueState<T> {
     items: VecDeque<T>,
     senders: Vec<Waker>,
     reserved: HashMap<DispatchId, usize>,
+    is_closed: bool,
 }
 
 impl<T> Queue<T> {
@@ -1993,6 +2033,7 @@ impl<T> Queue<T> {
                 items: VecDeque::new(),
                 senders: Vec::new(),
                 reserved: HashMap::new(),
+                is_closed: false,
             }),
             arrived: Condvar::new(),
             capacity: AtomicUsize::new(capacity),
@@ -2006,20 +2047,56 @@ impl<T> Queue<T> {
     /// Whether a sender may queue now. A sender that may not waits until a
     /// batch is taken. The capacity is a soft bound: senders that were ready
     /// together may all queue.
-    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), mpsc::SendError>> {
         let mut state = self.lock();
 
-        if state.items.len() < self.capacity.load(Ordering::SeqCst) {
-            Poll::Ready(())
+        if state.is_closed {
+            Poll::Ready(Err(disconnected()))
+        } else if state.items.len() < self.capacity.load(Ordering::SeqCst) {
+            Poll::Ready(Ok(()))
         } else {
             state.senders.push(cx.waker().clone());
             Poll::Pending
         }
     }
 
-    fn push(&self, item: T) {
-        self.lock().items.push_back(item);
+    /// Queues an item, or drops it once the queue is closed.
+    fn push(&self, item: T) -> bool {
+        let mut state = self.lock();
+
+        if state.is_closed {
+            drop(state);
+            drop(item);
+
+            return false;
+        }
+
+        state.items.push_back(item);
+        drop(state);
+
         self.arrived.notify_all();
+        true
+    }
+
+    /// Closes the queue: what it holds is dropped, the senders waiting for
+    /// room are woken, and every later send fails, so the tasks sending to a
+    /// gone emulator end instead of waiting forever.
+    fn close(&self) {
+        let (items, senders) = {
+            let mut state = self.lock();
+            state.is_closed = true;
+
+            (
+                std::mem::take(&mut state.items),
+                std::mem::take(&mut state.senders),
+            )
+        };
+
+        for sender in senders {
+            sender.wake();
+        }
+
+        drop(items);
     }
 
     fn take_all(&self) -> VecDeque<T> {
@@ -2097,6 +2174,26 @@ impl<T> Queue<T> {
     }
 }
 
+/// Closes the queue of a headless [`Emulator`] when the emulator goes.
+struct Closer<T>(Arc<Queue<T>>);
+
+impl<T> Drop for Closer<T> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// The error of a send to a closed queue.
+fn disconnected() -> mpsc::SendError {
+    let (mut sender, receiver) = mpsc::channel::<()>(0);
+    drop(receiver);
+
+    sender
+        .try_send(())
+        .expect_err("A channel with no receiver refuses")
+        .into_send_error()
+}
+
 /// A place on the queue of a headless [`Emulator`], reserved for a follow-up
 /// of a dispatch. Until it is sent or dropped, the dispatch counts as
 /// outstanding.
@@ -2110,7 +2207,7 @@ impl<T> Reservation<T> {
     /// Queues the follow-up, then gives the reservation back, so the
     /// dispatch is never seen settled before its follow-up is queued.
     fn send(mut self, item: T) {
-        self.queue.push(item);
+        let _ = self.queue.push(item);
         self.is_sent = true;
         self.queue.unreserve(self.id);
     }
@@ -2183,11 +2280,11 @@ mod tests {
     fn a_batch_takes_only_what_was_queued_when_it_starts() {
         let queue = Queue::new(QUEUE_CAPACITY);
 
-        queue.push(1);
-        queue.push(2);
+        let _ = queue.push(1);
+        let _ = queue.push(2);
 
         let batch = queue.take_all();
-        queue.push(3);
+        let _ = queue.push(3);
 
         assert_eq!(batch, [1, 2]);
         assert_eq!(queue.take_all(), [3]);
