@@ -2378,6 +2378,7 @@ dependencies = [
  "iced_renderer",
  "iced_runtime",
  "iced_selector",
+ "iced_widget",
  "nom",
  "png",
  "sha2",
