@@ -106,6 +106,33 @@ where
         }
     }
 
+    /// Tracks a [`Subscription`] like [`track`](Self::track), passing every
+    /// output a recipe makes from a tagged event through `tag`.
+    ///
+    /// See [`Tracker::update_tagged`] to learn more.
+    ///
+    /// [`Tracker::update_tagged`]: subscription::Tracker::update_tagged
+    /// [`Subscription`]: crate::Subscription
+    pub fn track_tagged(
+        &mut self,
+        recipes: impl IntoIterator<Item = Box<dyn subscription::Recipe<Output = Message>>>,
+        tag: fn(Message, u64) -> Message,
+    ) {
+        let Runtime {
+            executor,
+            subscriptions,
+            sender,
+            ..
+        } = self;
+
+        let futures = executor
+            .enter(|| subscriptions.update_tagged(recipes.into_iter(), sender.clone(), tag));
+
+        for future in futures {
+            executor.spawn(future);
+        }
+    }
+
     /// Broadcasts an event to all the subscriptions currently alive in the
     /// [`Runtime`].
     ///
@@ -114,5 +141,22 @@ where
     /// [`Tracker::broadcast`]: subscription::Tracker::broadcast
     pub fn broadcast(&mut self, event: subscription::Event) {
         self.subscriptions.broadcast(event);
+    }
+
+    /// Broadcasts an event like [`broadcast`](Self::broadcast), with a tag
+    /// that the outputs made from it carry (0 is no tag).
+    ///
+    /// See [`Tracker::broadcast_tagged`] to learn more.
+    ///
+    /// [`Tracker::broadcast_tagged`]: subscription::Tracker::broadcast_tagged
+    pub fn broadcast_tagged(&mut self, event: subscription::Event, tag: u64) {
+        self.subscriptions.broadcast_tagged(event, tag);
+    }
+
+    /// The [`Deliveries`] of the events broadcast to the subscriptions.
+    ///
+    /// [`Deliveries`]: subscription::Deliveries
+    pub fn deliveries(&self) -> std::sync::Arc<subscription::Deliveries> {
+        self.subscriptions.deliveries()
     }
 }

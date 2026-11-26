@@ -1,7 +1,7 @@
 //! Listen to external events in your application.
 mod tracker;
 
-pub use tracker::Tracker;
+pub use tracker::{Deliveries, Delivery, Tracker};
 
 use crate::core::event;
 use crate::core::theme;
