@@ -17,6 +17,26 @@ use crate::{
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{self, AtomicBool};
+
+static CARET_BLINK: AtomicBool = AtomicBool::new(true);
+
+/// Turns the caret blink of every focused editor and text input of the
+/// process on or off. It is on by default.
+///
+/// With the blink off, a focused field still draws its caret, but it no
+/// longer asks for a redraw to blink it, so a window that holds a focused
+/// field can go idle. It is meant for emulated windows in tests.
+pub fn set_caret_blink(blink: bool) {
+    CARET_BLINK.store(blink, atomic::Ordering::Relaxed);
+}
+
+/// Whether focused editors and text inputs blink their caret.
+///
+/// See [`set_caret_blink`].
+pub fn caret_blink() -> bool {
+    CARET_BLINK.load(atomic::Ordering::Relaxed)
+}
 
 /// A component that can be used by widgets to edit multi-line text.
 pub trait Editor: Sized + Default {
@@ -360,6 +380,10 @@ impl State {
                 }
 
                 focus.now = *now;
+
+                if !caret_blink() {
+                    return None;
+                }
 
                 let millis_until_redraw = Focus::CURSOR_BLINK_INTERVAL_MILLIS
                     - (focus.now - focus.updated_at).as_millis()
@@ -750,8 +774,9 @@ impl Focus {
 
     fn is_cursor_visible(&self) -> bool {
         self.is_window_focused
-            && ((self.now - self.updated_at).as_millis() / Self::CURSOR_BLINK_INTERVAL_MILLIS)
-                .is_multiple_of(2)
+            && (!caret_blink()
+                || ((self.now - self.updated_at).as_millis() / Self::CURSOR_BLINK_INTERVAL_MILLIS)
+                    .is_multiple_of(2))
     }
 }
 
