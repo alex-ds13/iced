@@ -41,8 +41,9 @@ pub struct Execution {
 ///   an output from it (a filter that declined it),
 /// - when the output its recipe made from it was sent to the runtime, or
 ///   dropped unsent,
-/// - when the listener is dropped, for a delivery still queued or taken and
-///   not settled yet.
+/// - when the recipe drops its events, for a delivery still queued,
+/// - when the forwarding of the recipe's outputs ends, is cancelled, or is
+///   dropped, for the delivery taken last and not settled yet.
 ///
 /// So once [`outstanding`](Self::outstanding) is observed at zero, every
 /// output made from the events delivered before has reached the runtime.
@@ -214,7 +215,6 @@ impl Stream for Counted {
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.settle_taken();
         self.receiver.close();
 
         // A broadcast that got in before the close may still be pushing its
@@ -230,6 +230,27 @@ impl Drop for Counted {
                 Err(mpsc::TryRecvError::Empty) => std::thread::yield_now(),
                 Err(mpsc::TryRecvError::Closed) => break,
             }
+        }
+    }
+}
+
+/// The forwarding of a recipe's outputs, which owns the delivery the recipe
+/// took last: a recipe may drop its events and still make an output from
+/// the one it took, so that delivery settles only when its output was sent
+/// or when the forwarding ends, is cancelled, or is dropped.
+struct Forwarding {
+    deliveries: Arc<Deliveries>,
+    taken: Arc<Taken>,
+    recipe: u64,
+}
+
+impl Drop for Forwarding {
+    fn drop(&mut self) {
+        if let Some(tag) = self.taken.take() {
+            self.deliveries.settle(Delivery {
+                tag,
+                recipe: self.recipe,
+            });
         }
     }
 }
@@ -355,7 +376,15 @@ impl Tracker {
                 .boxed(),
             );
 
+            let forwarding = Forwarding {
+                deliveries: deliveries.clone(),
+                taken: taken.clone(),
+                recipe: id,
+            };
+
             let future = async move {
+                let _forwarding = forwarding;
+
                 loop {
                     let select = futures::future::select(&mut canceled, stream.next());
 
