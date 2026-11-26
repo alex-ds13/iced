@@ -1057,3 +1057,25 @@ impl<T: Editor> TextInput for T {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_caret_stays_visible_in_its_hidden_phase_without_the_blink() {
+        let focus = Focus::now();
+        let hidden = Focus {
+            now: focus.updated_at + Duration::from_millis(600),
+            ..focus
+        };
+
+        assert!(!hidden.is_cursor_visible());
+
+        set_caret_blink(false);
+        let is_visible = hidden.is_cursor_visible();
+        set_caret_blink(true);
+
+        assert!(is_visible);
+    }
+}

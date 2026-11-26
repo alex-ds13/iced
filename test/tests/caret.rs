@@ -111,6 +111,7 @@ fn a_focused_field_asks_for_caret_frames_only_while_the_caret_blinks() {
         .expect("The emulator settles");
 
     assert_eq!(next_frame(&mut emulator, &app), window::RedrawRequest::Wait);
+    assert!(editor::caret_blink(), "the caret blinks by default");
 
     for id in ["input", "editor", "combo"] {
         let _ = emulator.send(&app, Message::Focus(id));
