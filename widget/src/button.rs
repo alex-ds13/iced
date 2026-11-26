@@ -24,7 +24,7 @@ use crate::core::renderer;
 use crate::core::theme::palette;
 use crate::core::touch;
 use crate::core::widget::tree::{self, Tree};
-use crate::core::widget::{Meta, Operation};
+use crate::core::widget::{self, Meta, Operation};
 use crate::core::window;
 use crate::core::{
     Background, Color, Event, Layout, Length, Padding, Rectangle, Shadow, Shell, Size, Theme,
@@ -73,6 +73,7 @@ where
     Theme: Catalog,
 {
     content: W,
+    id: Option<widget::Id>,
     on_press: Option<OnPress<'a, Message>>,
     width: Length,
     height: Length,
@@ -104,6 +105,7 @@ where
     pub fn new(content: W) -> Self {
         Button {
             content,
+            id: None,
             on_press: None,
             width: Length::Fit,
             height: Length::Fit,
@@ -112,6 +114,12 @@ where
             class: Theme::default(),
             status: None,
         }
+    }
+
+    /// Sets the [`widget::Id`] of the [`Button`].
+    pub fn id(mut self, id: impl Into<widget::Id>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 
     /// Sets the width of the [`Button`].
@@ -265,7 +273,7 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.container(None, layout.bounds(), viewport);
+        operation.container(self.id.as_ref(), layout.bounds(), viewport);
         operation.traverse(&mut |operation| {
             let (layout, tree) = layout.iter_mut(&mut tree.children).next().unwrap();
 
