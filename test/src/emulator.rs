@@ -11,6 +11,7 @@
 //!   frames, and [`Emulator::drain_batch`] for the runtime work that arrives
 //!   later. [`Emulator::settle`] is the completion fence built on them.
 use crate::core;
+use crate::core::clipboard;
 use crate::core::font;
 use crate::core::mouse;
 use crate::core::renderer;
@@ -22,6 +23,7 @@ use crate::core::{Bytes, InputMethod, Point, Size, Widget};
 use crate::instruction;
 use crate::program;
 use crate::program::Program;
+use crate::query::{self, Query};
 use crate::runtime;
 use crate::runtime::futures::futures::channel::mpsc;
 use crate::runtime::futures::futures::task::{self as futures_task, Context, Poll, Waker};
@@ -70,6 +72,8 @@ pub struct Emulator<P: Program> {
     tasks: HashMap<DispatchId, usize>,
     leftover: Vec<Queued<P::Message>>,
     frame_owed: bool,
+    clipboard: Clipboard,
+    surface: Window,
 }
 
 /// The id of a [dispatch](Emulator::dispatch), a [send](Emulator::send), or a
@@ -392,6 +396,8 @@ impl<P: Program + 'static> Emulator<P> {
             tasks: HashMap::new(),
             leftover: Vec::new(),
             frame_owed: false,
+            clipboard: Clipboard::default(),
+            surface: Window::new(program.window()),
         };
 
         (emulator, task)
@@ -439,7 +445,7 @@ impl<P: Program + 'static> Emulator<P> {
                 }
             }
             Action_::TaskDone(_) => {}
-            Action_::Runtime(action, _) => match action {
+            Action_::Runtime(action, id) => match action {
                 runtime::Action::Output(message) => {
                     self.update(program, message);
                 }
@@ -447,11 +453,10 @@ impl<P: Program + 'static> Emulator<P> {
                     self.operate(program, vec![operation]);
                 }
                 runtime::Action::Clipboard(action) => {
-                    // TODO
-                    dbg!(action);
+                    self.serve_clipboard_action(action, id);
                 }
                 runtime::Action::Window(action) => {
-                    self.window_action(action, 0);
+                    self.window_action(action, id);
                 }
                 runtime::Action::System(action) => {
                     // TODO
@@ -469,14 +474,18 @@ impl<P: Program + 'static> Emulator<P> {
                     dbg!(action);
                 }
                 runtime::Action::Event { window, event } => {
-                    // TODO
-                    dbg!(window, event);
+                    if window == self.window {
+                        for (message, _id, receipt) in self.interact(program, &[event], id) {
+                            self.update(program, message);
+                            drop(receipt);
+                        }
+                    }
                 }
                 runtime::Action::Tick => {
                     // TODO
                 }
                 runtime::Action::Exit => {
-                    // TODO
+                    self.surface.has_exited = true;
                 }
                 runtime::Action::Reload => {
                     // TODO
@@ -499,7 +508,7 @@ impl<P: Program + 'static> Emulator<P> {
         let user_interface = UserInterface::build(
             program.view(&self.state, self.window),
             self.size,
-            self.cache.take().unwrap(),
+            self.cache.take().unwrap_or_default(),
             &mut self.renderer,
         );
 
@@ -759,7 +768,7 @@ impl<P: Program + 'static> Emulator<P> {
             let mut user_interface = UserInterface::build(
                 view,
                 self.size,
-                self.cache.take().expect("Take user interface cache"),
+                self.cache.take().unwrap_or_default(),
                 &mut self.renderer,
             );
             frame.layout += started.elapsed();
@@ -948,6 +957,13 @@ impl<P: Program + 'static> Emulator<P> {
     /// `frame` must draw (with [`redraw`](Self::redraw)), or the fence can
     /// only end at the deadline.
     ///
+    /// Every frame broadcasts its redraw to the subscriptions, and those
+    /// deliveries count too. So while a recipe stops reading its events, the
+    /// fence cannot complete (every later frame queues behind it), and while
+    /// a subscription answers every frame with a message (an animation
+    /// clock), every frame owes another one and the fence ends at the
+    /// deadline.
+    ///
     /// # Panics
     ///
     /// When the [`Emulator`] was not made with [`headless`](Self::headless).
@@ -1098,6 +1114,57 @@ impl<P: Program + 'static> Emulator<P> {
         self.mouse_interaction
     }
 
+    /// The id of the emulated window.
+    pub fn window_id(&self) -> core::window::Id {
+        self.window
+    }
+
+    /// What the window actions did to the emulated window. Meant for the
+    /// harness.
+    pub fn window_state(&self) -> &Window {
+        &self.surface
+    }
+
+    /// The emulator's clipboard. Meant for the harness.
+    pub fn clipboard(&self) -> &Clipboard {
+        &self.clipboard
+    }
+
+    /// The emulator's clipboard, to set what a paste will read. Meant for
+    /// the harness.
+    pub fn clipboard_mut(&mut self) -> &mut Clipboard {
+        &mut self.clipboard
+    }
+
+    /// Every widget with an id in the current interface, one record per
+    /// widget, read in one visit that changes nothing. Meant for the
+    /// harness: see [`query`](crate::query) for how a step resolves its
+    /// target with it.
+    pub fn query(&mut self, program: &P) -> Query {
+        use widget::Operation;
+
+        let mut user_interface = UserInterface::build(
+            program.view(&self.state, self.window),
+            self.size,
+            self.cache.take().unwrap_or_default(),
+            &mut self.renderer,
+        );
+
+        let mut operation = Selector::find_all(query::record());
+
+        user_interface.operate(
+            &self.renderer,
+            &mut widget::operation::black_box(&mut operation),
+        );
+
+        self.cache = Some(user_interface.into_cache());
+
+        match operation.finish() {
+            widget::operation::Outcome::Some(found) => Query::from_found(found),
+            _ => Query::default(),
+        }
+    }
+
     fn queue(&self, operation: &str) -> &Arc<Queue<Event<P>>> {
         self.queue.as_ref().unwrap_or_else(|| {
             panic!("`Emulator::{operation}` needs an emulator made with `Emulator::headless`")
@@ -1150,7 +1217,7 @@ impl<P: Program + 'static> Emulator<P> {
         let mut user_interface = UserInterface::build(
             program.view(&self.state, self.window),
             self.size,
-            self.cache.take().expect("Take user interface cache"),
+            self.cache.take().unwrap_or_default(),
             &mut self.renderer,
         );
 
@@ -1206,21 +1273,54 @@ impl<P: Program + 'static> Emulator<P> {
     }
 
     /// Serves the clipboard requests the user interface made while handling
-    /// the dispatch `id`.
+    /// the dispatch `id`, from the emulator's [`Clipboard`].
     ///
-    /// The emulator has no clipboard: the requests are dropped and no reply
-    /// event is sent. A reply must go back through [`Self::reserve`], so the
-    /// dispatch stays outstanding until the reply is queued.
+    /// As in the windowed shell, the reads are answered first, then the
+    /// write, each with a clipboard event sent back through the user
+    /// interface. The events keep the dispatch id and are queued through a
+    /// reservation, so the dispatch is outstanding until they are.
     fn serve_clipboard(&mut self, requests: core::Clipboard, id: DispatchId) {
-        let _ = (requests, id);
+        for kind in requests.reads {
+            let result = self.clipboard.read(kind).map(Arc::new);
+            self.reply(id, core::Event::Clipboard(clipboard::Event::Read(result)));
+        }
+
+        if let Some(content) = requests.write {
+            let result = self.clipboard.write(content);
+            self.reply(
+                id,
+                core::Event::Clipboard(clipboard::Event::Written(result)),
+            );
+        }
     }
 
-    /// Serves a clipboard action of a task of the dispatch `id`.
-    ///
-    /// The emulator has no clipboard: the action is dropped, and the task
-    /// awaiting its answer sees its channel closed.
+    /// Serves a clipboard action of a task of the dispatch `id`, from the
+    /// emulator's [`Clipboard`]. The task gets its answer at once.
     fn serve_clipboard_action(&mut self, action: runtime::clipboard::Action, id: DispatchId) {
-        let _ = (action, id);
+        let _ = id;
+
+        match action {
+            runtime::clipboard::Action::Read { kind, channel } => {
+                let _ = channel.send(self.clipboard.read(kind));
+            }
+            runtime::clipboard::Action::Write { content, channel } => {
+                let _ = channel.send(self.clipboard.write(content));
+            }
+        }
+    }
+
+    /// Sends an event back through the user interface for the dispatch `id`:
+    /// on the queue of a headless emulator, else through the caller.
+    fn reply(&mut self, id: DispatchId, event: core::Event) {
+        let action = runtime::Action::Event {
+            window: self.window,
+            event,
+        };
+
+        match self.reserve(id) {
+            Some(reservation) => reservation.send(runtime_event(action, id)),
+            None => self.runtime.send(runtime_event(action, id)),
+        }
     }
 
     /// Reserves a place on the queue for a follow-up of the dispatch `id`
@@ -1383,11 +1483,13 @@ impl<P: Program + 'static> Emulator<P> {
             runtime::Action::Font(action) => {
                 font_action(action);
             }
+            runtime::Action::Exit => {
+                self.surface.has_exited = true;
+            }
             runtime::Action::System(_)
             | runtime::Action::Image(_)
             | runtime::Action::Backend(_)
             | runtime::Action::Tick
-            | runtime::Action::Exit
             | runtime::Action::Reload => {}
         }
     }
@@ -1396,7 +1498,7 @@ impl<P: Program + 'static> Emulator<P> {
         let mut user_interface = UserInterface::build(
             program.view(&self.state, self.window),
             self.size,
-            self.cache.take().expect("Take user interface cache"),
+            self.cache.take().unwrap_or_default(),
             &mut self.renderer,
         );
 
@@ -1422,37 +1524,41 @@ impl<P: Program + 'static> Emulator<P> {
         self.frame_owed = true;
     }
 
+    /// Runs a window action against the emulated window: setters change it
+    /// or record the request, getters answer from it. An action for another
+    /// window is dropped, so a getter's task sees its channel closed.
     fn window_action(&mut self, action: runtime::window::Action, id: DispatchId) {
-        use crate::runtime::window;
+        use crate::runtime::window::Action;
 
         match action {
-            window::Action::Open(id, _settings, sender) => {
-                self.window = id;
+            Action::Open(window, _settings, sender) => {
+                self.window = window;
 
                 let _ = sender.send(self.window);
             }
-            window::Action::GetOldest(sender) | window::Action::GetLatest(sender) => {
+            Action::GetOldest(sender) | Action::GetLatest(sender) => {
                 let _ = sender.send(Some(self.window));
             }
-            window::Action::GetSize(id, sender) if id == self.window => {
-                let _ = sender.send(self.size);
+            Action::SetAllowAutomaticTabbing(_) => {
+                self.surface.requests.push("set_allow_automatic_tabbing");
             }
-            window::Action::GetMaximized(id, sender) if id == self.window => {
-                let _ = sender.send(false);
+            Action::RedrawAll | Action::RelayoutAll => {
+                self.request_redraw(window::RedrawRequest::NextFrame);
+                self.frame_owed = true;
             }
-            window::Action::GetMinimized(id, sender) if id == self.window => {
-                let _ = sender.send(None);
+            Action::Close(target) if target == self.window => {
+                self.surface.is_closed = true;
+
+                self.runtime.broadcast_tagged(
+                    subscription::Event::Interaction {
+                        window: target,
+                        event: core::Event::Window(core::window::Event::Closed),
+                        status: core::event::Status::Ignored,
+                    },
+                    id,
+                );
             }
-            window::Action::GetPosition(id, sender) if id == self.window => {
-                let _ = sender.send(Some(Point::ORIGIN));
-            }
-            window::Action::GetScaleFactor(id, sender) if id == self.window => {
-                let _ = sender.send(1.0);
-            }
-            window::Action::GetMode(id, sender) if id == self.window => {
-                let _ = sender.send(core::window::Mode::Windowed);
-            }
-            window::Action::Resize(target, size) if target == self.window => {
+            Action::Resize(target, size) if target == self.window => {
                 // The window reports its new size with an event, as a real one does.
                 let is_queued = self.follow_up(
                     id,
@@ -1466,9 +1572,94 @@ impl<P: Program + 'static> Emulator<P> {
                     self.size = size;
                 }
             }
-            _ => {
-                // Ignored
+            Action::GetSize(target, sender) if target == self.window => {
+                let _ = sender.send(self.size);
             }
+            Action::GetMaximized(target, sender) if target == self.window => {
+                let _ = sender.send(self.surface.is_maximized);
+            }
+            Action::Maximize(target, is_maximized) if target == self.window => {
+                self.surface.is_maximized = is_maximized;
+            }
+            Action::ToggleMaximize(target) if target == self.window => {
+                self.surface.is_maximized = !self.surface.is_maximized;
+            }
+            Action::GetMinimized(target, sender) if target == self.window => {
+                let _ = sender.send(self.surface.is_minimized);
+            }
+            Action::Minimize(target, is_minimized) if target == self.window => {
+                self.surface.is_minimized = Some(is_minimized);
+            }
+            Action::GetPosition(target, sender) if target == self.window => {
+                let _ = sender.send(Some(self.surface.position));
+            }
+            Action::Move(target, position) if target == self.window => {
+                self.surface.position = position;
+            }
+            Action::GetScaleFactor(target, sender) if target == self.window => {
+                let _ = sender.send(self.surface.scale_factor);
+            }
+            Action::GetMode(target, sender) if target == self.window => {
+                let _ = sender.send(self.surface.mode);
+            }
+            Action::SetMode(target, mode) if target == self.window => {
+                self.surface.mode = mode;
+            }
+            Action::SetLevel(target, level) if target == self.window => {
+                self.surface.level = level;
+            }
+            Action::SetMinSize(target, size) if target == self.window => {
+                self.surface.min_size = size;
+            }
+            Action::SetMaxSize(target, size) if target == self.window => {
+                self.surface.max_size = size;
+            }
+            Action::SetResizable(target, is_resizable) if target == self.window => {
+                self.surface.is_resizable = is_resizable;
+            }
+            Action::SetResizeIncrements(target, increments) if target == self.window => {
+                self.surface.resize_increments = increments;
+            }
+            Action::GetRawId(target, sender) if target == self.window => {
+                let _ = sender.send(0);
+            }
+            Action::GetMonitorSize(target, sender) if target == self.window => {
+                let _ = sender.send(None);
+            }
+            Action::Run(target, run) if target == self.window => {
+                run(&core::window::Headless);
+            }
+            Action::Drag(target) if target == self.window => {
+                self.surface.requests.push("drag");
+            }
+            Action::DragResize(target, _) if target == self.window => {
+                self.surface.requests.push("drag_resize");
+            }
+            Action::ToggleDecorations(target) if target == self.window => {
+                self.surface.requests.push("toggle_decorations");
+            }
+            Action::RequestUserAttention(target, _) if target == self.window => {
+                self.surface.requests.push("request_user_attention");
+            }
+            Action::GainFocus(target) if target == self.window => {
+                self.surface.requests.push("gain_focus");
+            }
+            Action::ShowSystemMenu(target) if target == self.window => {
+                self.surface.requests.push("show_system_menu");
+            }
+            Action::SetIcon(target, _) if target == self.window => {
+                self.surface.requests.push("set_icon");
+            }
+            Action::Screenshot(target, _) if target == self.window => {
+                self.surface.requests.push("screenshot");
+            }
+            Action::EnableMousePassthrough(target) if target == self.window => {
+                self.surface.requests.push("enable_mouse_passthrough");
+            }
+            Action::DisableMousePassthrough(target) if target == self.window => {
+                self.surface.requests.push("disable_mouse_passthrough");
+            }
+            _ => {}
         }
     }
 
@@ -1496,7 +1687,7 @@ impl<P: Program + 'static> Emulator<P> {
         let mut user_interface = UserInterface::build(
             program.view(&self.state, self.window),
             self.size,
-            self.cache.take().unwrap(),
+            self.cache.take().unwrap_or_default(),
             &mut self.renderer,
         );
 
@@ -1537,6 +1728,29 @@ impl<P: Program + 'static> Emulator<P> {
             size: physical_size,
             scale_factor,
         }
+    }
+
+    /// Takes a [`window::Screenshot`] like [`screenshot`](Self::screenshot),
+    /// as a best effort for a failure report: a panic while taking it is
+    /// caught and gives `None`, and the [`Emulator`] stays usable.
+    ///
+    /// It gives `None` at once while the thread is panicking, since a second
+    /// panic there would abort the process and hide the first one. Call it
+    /// after catching the first panic, not from a destructor.
+    pub fn try_screenshot(
+        &mut self,
+        program: &P,
+        theme: &P::Theme,
+        scale_factor: f32,
+    ) -> Option<window::Screenshot> {
+        if std::thread::panicking() {
+            return None;
+        }
+
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.screenshot(program, theme, scale_factor)
+        }))
+        .ok()
     }
 
     /// Returns a reference to the state of the [`Emulator`].
@@ -1580,6 +1794,130 @@ impl fmt::Display for Mode {
             Self::Patient => "Patient",
             Self::Immediate => "Immediate",
         })
+    }
+}
+
+/// The clipboard of an [`Emulator`]: one slot, shared by the clipboard
+/// actions of tasks and the clipboard requests of widgets.
+///
+/// A read of a kind the content is not gives
+/// [`clipboard::Error::ContentNotAvailable`], as an empty clipboard does.
+/// Images are not kept apart from other content.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Clipboard {
+    content: Option<clipboard::Content>,
+}
+
+impl Clipboard {
+    /// The content, if any.
+    pub fn content(&self) -> Option<&clipboard::Content> {
+        self.content.as_ref()
+    }
+
+    /// The content, if it is text.
+    pub fn text(&self) -> Option<&str> {
+        match &self.content {
+            Some(clipboard::Content::Text(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Replaces the content.
+    pub fn set(&mut self, content: clipboard::Content) {
+        self.content = Some(content);
+    }
+
+    /// Replaces the content with text.
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.set(clipboard::Content::Text(text.into()));
+    }
+
+    /// Empties the clipboard.
+    pub fn clear(&mut self) {
+        self.content = None;
+    }
+
+    /// Reads the content of the given kind.
+    pub fn read(&self, kind: clipboard::Kind) -> Result<clipboard::Content, clipboard::Error> {
+        match &self.content {
+            Some(content) if kind_of(content) == Some(kind) => Ok(content.clone()),
+            _ => Err(clipboard::Error::ContentNotAvailable),
+        }
+    }
+
+    /// Writes the content.
+    pub fn write(&mut self, content: clipboard::Content) -> Result<(), clipboard::Error> {
+        self.content = Some(content);
+        Ok(())
+    }
+}
+
+fn kind_of(content: &clipboard::Content) -> Option<clipboard::Kind> {
+    match content {
+        clipboard::Content::Text(_) => Some(clipboard::Kind::Text),
+        clipboard::Content::Html(_) => Some(clipboard::Kind::Html),
+        clipboard::Content::Files(_) => Some(clipboard::Kind::Files),
+        _ => None,
+    }
+}
+
+/// What the window actions did to the window of an [`Emulator`]: the
+/// setters change it, the getters answer from it. Its size is
+/// [`Emulator::size`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    /// Whether the window was closed by a `Close` action.
+    pub is_closed: bool,
+    /// Whether the program asked to exit.
+    pub has_exited: bool,
+    /// Whether the window is maximized.
+    pub is_maximized: bool,
+    /// Whether the window is minimized, once a `Minimize` action said so.
+    pub is_minimized: Option<bool>,
+    /// The position of the window.
+    pub position: Point,
+    /// The mode of the window.
+    pub mode: core::window::Mode,
+    /// The scale factor of the window.
+    pub scale_factor: f32,
+    /// The level of the window.
+    pub level: core::window::Level,
+    /// The minimum size of the window.
+    pub min_size: Option<Size>,
+    /// The maximum size of the window.
+    pub max_size: Option<Size>,
+    /// The resize increments of the window.
+    pub resize_increments: Option<Size>,
+    /// Whether the window can be resized.
+    pub is_resizable: bool,
+    /// The actions that have no state of their own here, by name (`drag`,
+    /// `gain_focus`, `screenshot`, ...), in the order they ran.
+    pub requests: Vec<&'static str>,
+}
+
+impl Window {
+    fn new(settings: Option<core::window::Settings>) -> Self {
+        let settings = settings.unwrap_or_default();
+
+        Self {
+            is_closed: false,
+            has_exited: false,
+            is_maximized: settings.maximized,
+            is_minimized: None,
+            position: Point::ORIGIN,
+            mode: if settings.visible {
+                core::window::Mode::Windowed
+            } else {
+                core::window::Mode::Hidden
+            },
+            scale_factor: 1.0,
+            level: settings.level,
+            min_size: settings.min_size,
+            max_size: settings.max_size,
+            resize_increments: None,
+            is_resizable: settings.resizable,
+            requests: Vec::new(),
+        }
     }
 }
 

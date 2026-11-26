@@ -94,6 +94,7 @@ pub use iced_selector as selector;
 pub mod emulator;
 pub mod ice;
 pub mod instruction;
+pub mod query;
 pub mod simulator;
 
 mod error;
