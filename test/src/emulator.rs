@@ -36,6 +36,7 @@ use crate::runtime::{Task, UserInterface};
 use crate::{Instruction, Selector};
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::pin::Pin;
@@ -85,6 +86,50 @@ pub struct Emulator<P: Program> {
 /// events they broadcast, carries it. Work that no input caused (a recipe
 /// that takes no events, such as a timer or a file watcher) carries 0.
 pub type DispatchId = u64;
+
+thread_local! {
+    static CURRENT_DISPATCH: Cell<Option<DispatchId>> = const { Cell::new(None) };
+}
+
+/// Returns the [`DispatchId`] of the message an [`Emulator`] is handing to
+/// [`Program::update`] on this thread right now, or `None` outside such a
+/// call.
+///
+/// A headless [`Emulator`] gives every message its id: a dispatch's own
+/// messages and the output of the tasks it starts carry the dispatch's id
+/// (when the task ends later and its output comes through
+/// [`drain_batch`](Emulator::drain_batch) too), a [send](Emulator::send)'s
+/// carry the send's, and the output of a recipe that takes no events (a
+/// timer or a file watcher) carries 0.
+///
+/// The caller-owned driver does not tag the tasks it runs, so their output
+/// carries 0 like eventless work and cannot be told apart from it: there it
+/// gives `None` for a message whose id is 0, and for a message the caller
+/// passes to [`Emulator::update`]. The messages an instruction's interaction
+/// publishes in [`Emulator::run`], and the output of the recipes that took
+/// its events, carry the instruction's id.
+///
+/// An `update` that drives another [`Emulator`] on the same thread sees that
+/// emulator's id during the inner call and its own again afterwards.
+pub fn current_dispatch() -> Option<DispatchId> {
+    CURRENT_DISPATCH.get()
+}
+
+/// Runs `update` with `id` as the [`current_dispatch`], and puts the
+/// previous one back afterwards, after a panic too.
+fn updating<T>(id: Option<DispatchId>, update: impl FnOnce() -> T) -> T {
+    struct Restore(Option<DispatchId>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT_DISPATCH.set(self.0);
+        }
+    }
+
+    let _restore = Restore(CURRENT_DISPATCH.replace(id));
+
+    update()
+}
 
 /// What one frame drawn by [`Emulator::redraw`] cost and asked for.
 #[derive(Debug, Clone, Copy)]
@@ -264,6 +309,12 @@ fn runtime_event<P: Program>(action: runtime::Action<P::Message>, id: DispatchId
     Event::Action(Action(Action_::Runtime(action, id)))
 }
 
+/// The [`current_dispatch`] of a message the caller-owned driver received
+/// with `id`: 0 there is also the id of every task's output.
+fn caller_owned(id: DispatchId) -> Option<DispatchId> {
+    (id != 0).then_some(id)
+}
+
 fn tag<P: Program>(event: Event<P>, id: DispatchId) -> Event<P> {
     match event {
         Event::Action(Action(Action_::Runtime(action, _))) => runtime_event(action, id),
@@ -428,9 +479,16 @@ impl<P: Program + 'static> Emulator<P> {
     /// It belongs to the caller-owned driver: a headless [`Emulator`] takes
     /// messages through [`send`](Self::send).
     pub fn update(&mut self, program: &P, message: P::Message) {
-        let task = self
-            .runtime
-            .enter(|| program.update(&mut self.state, message));
+        self.update_as(program, message, None);
+    }
+
+    /// Updates the program as [`update`](Self::update) does, with `id` as
+    /// the [`current_dispatch`].
+    fn update_as(&mut self, program: &P, message: P::Message, id: Option<DispatchId>) {
+        let task = updating(id, || {
+            self.runtime
+                .enter(|| program.update(&mut self.state, message))
+        });
 
         self.resubscribe(program);
 
@@ -463,7 +521,7 @@ impl<P: Program + 'static> Emulator<P> {
             Action_::TaskDone(_) => {}
             Action_::Runtime(action, id) => match action {
                 runtime::Action::Output(message) => {
-                    self.update(program, message);
+                    self.update_as(program, message, caller_owned(id));
                 }
                 runtime::Action::Widget(operation) => {
                     self.operate(program, vec![operation]);
@@ -491,8 +549,8 @@ impl<P: Program + 'static> Emulator<P> {
                 }
                 runtime::Action::Event { window, event } => {
                     if window == self.window {
-                        for (message, _id, receipt) in self.interact(program, &[event], id) {
-                            self.update(program, message);
+                        for (message, id, receipt) in self.interact(program, &[event], id) {
+                            self.update_as(program, message, caller_owned(id));
                             drop(receipt);
                         }
                     }
@@ -586,8 +644,8 @@ impl<P: Program + 'static> Emulator<P> {
                 let messages = self.interact(program, &events, id);
 
                 let task = self.runtime.enter(|| {
-                    Task::batch(messages.into_iter().map(|(message, _id, receipt)| {
-                        let task = program.update(&mut self.state, message);
+                    Task::batch(messages.into_iter().map(|(message, id, receipt)| {
+                        let task = updating(Some(id), || program.update(&mut self.state, message));
                         drop(receipt);
                         task
                     }))
@@ -1389,9 +1447,10 @@ impl<P: Program + 'static> Emulator<P> {
             let mut outputs = VecDeque::new();
 
             for (message, id, receipt) in messages.drain(..) {
-                let task = self
-                    .runtime
-                    .enter(|| program.update(&mut self.state, message));
+                let task = updating(Some(id), || {
+                    self.runtime
+                        .enter(|| program.update(&mut self.state, message))
+                });
 
                 drop(receipt);
                 applied += 1;

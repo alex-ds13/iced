@@ -1316,3 +1316,175 @@ fn a_ready_window_setter_started_during_a_redraw_lands_after_that_draw() {
 
     assert!(emulator.window_state().is_maximized);
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tagged {
+    Clicked,
+    Ready,
+    Later,
+    Sent,
+    SentReady,
+    Watch,
+    Ticked,
+}
+
+#[derive(Default)]
+struct TaggedState {
+    watch: bool,
+    seen: Vec<(Tagged, Option<emulator::DispatchId>)>,
+}
+
+/// Records the dispatch each message carries into `update`.
+#[derive(Default)]
+struct Tagging {
+    later: Gate,
+}
+
+/// Sends `Ticked` once, without taking any event.
+struct Eventless;
+
+impl Recipe for Eventless {
+    type Output = Tagged;
+
+    fn hash(&self, state: &mut Hasher) {
+        "eventless".hash(state);
+    }
+
+    fn stream(self: Box<Self>, _input: EventStream) -> BoxStream<Tagged> {
+        stream::once(async { Tagged::Ticked }).boxed()
+    }
+}
+
+impl Program for Tagging {
+    type State = TaggedState;
+    type Message = Tagged;
+    type Theme = Theme;
+    type Renderer = iced_test::renderer::Renderer;
+    type Executor = thread_pool::Executor;
+
+    fn name() -> &'static str {
+        "tagging"
+    }
+
+    fn settings(&self) -> Settings {
+        Settings::default()
+    }
+
+    fn window(&self) -> Option<window::Settings> {
+        None
+    }
+
+    fn boot(&self) -> (TaggedState, Task<Tagged>) {
+        (TaggedState::default(), Task::none())
+    }
+
+    fn update(&self, state: &mut TaggedState, message: Tagged) -> Task<Tagged> {
+        state.seen.push((message, emulator::current_dispatch()));
+
+        match message {
+            Tagged::Clicked => {
+                let wait = self.later.wait();
+
+                Task::batch([
+                    Task::done(Tagged::Ready),
+                    Task::future(async move {
+                        wait.await;
+                        Tagged::Later
+                    }),
+                ])
+            }
+            Tagged::Sent => Task::done(Tagged::SentReady),
+            Tagged::Watch => {
+                state.watch = true;
+                Task::none()
+            }
+            Tagged::Ready | Tagged::Later | Tagged::SentReady | Tagged::Ticked => Task::none(),
+        }
+    }
+
+    fn view<'a>(
+        &self,
+        _state: &'a TaggedState,
+        _window: window::Id,
+    ) -> impl Widget<Tagged, Theme, Self::Renderer> + 'a {
+        iced_widget::button(iced_widget::text("Go"))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .on_press(Tagged::Clicked)
+    }
+
+    fn subscription(&self, state: &TaggedState) -> Subscription<Tagged> {
+        if state.watch {
+            subscription::from_recipe(Eventless)
+        } else {
+            Subscription::none()
+        }
+    }
+}
+
+fn drain_until_seen(emulator: &mut Emulator<Tagging>, app: &Tagging, message: Tagged) {
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !emulator
+        .state()
+        .seen
+        .iter()
+        .any(|(seen, _)| *seen == message)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {message:?}"
+        );
+        let _ = emulator.wait_for_work(TIMEOUT);
+        let _ = emulator.drain_batch(app);
+    }
+}
+
+#[test]
+fn update_sees_the_dispatch_each_message_carries() {
+    let app = Tagging::default();
+    let mut emulator = Emulator::headless(&app, SIZE);
+    emulator
+        .settle(&app, &[], TIMEOUT, |emulator, app| {
+            let _ = emulator.redraw(app, Instant::now());
+        })
+        .expect("The emulator settles");
+
+    assert_eq!(emulator::current_dispatch(), None);
+
+    let point = Point::new(5.0, 5.0);
+    let _ = emulator.dispatch(
+        &app,
+        Event::Mouse(mouse::Event::CursorMoved { position: point }),
+    );
+    let _ = emulator.dispatch(
+        &app,
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+    );
+    let clicked = emulator.dispatch(
+        &app,
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    );
+
+    assert_eq!(emulator.pending_tasks(clicked), 1);
+    app.later.open();
+    drain_until_seen(&mut emulator, &app, Tagged::Later);
+
+    let sent = emulator.send(&app, Tagged::Sent);
+    let watch = emulator.send(&app, Tagged::Watch);
+    drain_until_seen(&mut emulator, &app, Tagged::Ticked);
+
+    assert_eq!(
+        emulator.state().seen,
+        [
+            (Tagged::Clicked, Some(clicked)),
+            (Tagged::Ready, Some(clicked)),
+            (Tagged::Later, Some(clicked)),
+            (Tagged::Sent, Some(sent)),
+            (Tagged::SentReady, Some(sent)),
+            (Tagged::Watch, Some(watch)),
+            (Tagged::Ticked, Some(0)),
+        ]
+    );
+    assert_eq!(emulator::current_dispatch(), None);
+}
